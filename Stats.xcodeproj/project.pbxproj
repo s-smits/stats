@@ -226,6 +226,8 @@
 		9AF9EE0F2464875F005D2270 /* main.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AF9EE0E2464875F005D2270 /* main.swift */; };
 		9AF9EE1124648ADC005D2270 /* readers.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9AF9EE1024648ADC005D2270 /* readers.swift */; };
 		AA00000000000000000000A1 /* libIOReport.tbd in Frameworks */ = {isa = PBXBuildFile; fileRef = 5C1E45552D11D66200525864 /* libIOReport.tbd */; };
+		F5E2D9BBC923B3284C351B3E /* Fleet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 892F5404E5D1FD19C3E95D57 /* Fleet.swift */; };
+		C4A8E65E176BC1119C40E508 /* fleet.swift in Sources */ = {isa = PBXBuildFile; fileRef = 9F8374CC85EF17313054E4B0 /* fleet.swift */; };
 /* End PBXBuildFile section */
 
 /* Begin PBXContainerItemProxy section */
@@ -790,6 +792,8 @@
 		CE47845D298F55F900F564FD /* th */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = th; path = th.lproj/Localizable.strings; sourceTree = "<group>"; };
 		F8A38F83253303A8006D4D81 /* de */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = de; path = de.lproj/Localizable.strings; sourceTree = "<group>"; };
 		FCBD9253255C7D9900E1621A /* pt-BR */ = {isa = PBXFileReference; lastKnownFileType = text.plist.strings; name = "pt-BR"; path = "pt-BR.lproj/Localizable.strings"; sourceTree = "<group>"; };
+		892F5404E5D1FD19C3E95D57 /* Fleet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = Fleet.swift; sourceTree = "<group>"; };
+		9F8374CC85EF17313054E4B0 /* fleet.swift */ = {isa = PBXFileReference; lastKnownFileType = sourcecode.swift; path = fleet.swift; sourceTree = "<group>"; };
 /* End PBXFileReference section */
 
 /* Begin PBXFrameworksBuildPhase section */
@@ -1262,6 +1266,7 @@
 				5CF221142B1F4792006C583F /* notifications.swift */,
 				5C0A9CA32C467F7A00EE6A89 /* widget.swift */,
 				5C30CD5F2F8A8F930001EF1C /* preview.swift */,
+				9F8374CC85EF17313054E4B0 /* fleet.swift */,
 				9A90E18C24EAD2BB00471E9A /* Info.plist */,
 				9A90E19724EAD3B000471E9A /* config.plist */,
 				5CC804292F7EDECA00B78DC7 /* bridge.h */,
@@ -1307,6 +1312,7 @@
 			children = (
 				5C038CF52D86EE8700516809 /* SystemStats.swift */,
 				9A2848022666AB2F00EC1F6D /* Store.swift */,
+				892F5404E5D1FD19C3E95D57 /* Fleet.swift */,
 				9A2848042666AB2F00EC1F6D /* Charts.swift */,
 				9A2848032666AB2F00EC1F6D /* SystemKit.swift */,
 				9A2848072666AB3000EC1F6D /* Updater.swift */,
@@ -2290,6 +2296,7 @@
 				9A2848202666AB3600EC1F6D /* types.swift in Sources */,
 				9A28481E2666AB3600EC1F6D /* extensions.swift in Sources */,
 				9A2848092666AB3000EC1F6D /* Store.swift in Sources */,
+				F5E2D9BBC923B3284C351B3E /* Fleet.swift in Sources */,
 				9A28481F2666AB3600EC1F6D /* constants.swift in Sources */,
 				9A28480A2666AB3000EC1F6D /* SystemKit.swift in Sources */,
 				9A28477D2666AA5000EC1F6D /* widget.swift in Sources */,
@@ -2371,6 +2378,7 @@
 				9A53EBFB24EB041E00648841 /* popup.swift in Sources */,
 				9A53EBF924EAFA5200648841 /* settings.swift in Sources */,
 				5C30CD602F8A8F950001EF1C /* preview.swift in Sources */,
+				C4A8E65E176BC1119C40E508 /* fleet.swift in Sources */,
 				5CF221152B1F4792006C583F /* notifications.swift in Sources */,
 			);
 			runOnlyForDeploymentPostprocessing = 0;

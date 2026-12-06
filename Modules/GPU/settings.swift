@@ -46,6 +46,7 @@ internal class Settings: NSStackView, Settings_v {
     public var callbackWhenUpdateNumberOfProcesses: (() -> Void) = {}
     public var setInterval: ((_ value: Int) -> Void) = {_ in }
     public var setTopInterval: ((_ value: Int) -> Void) = {_ in }
+    public var callbackWhenToggleFleet: (() -> Void) = {}
     
     private var button: NSPopUpButton?
     
@@ -117,6 +118,15 @@ internal class Settings: NSStackView, Settings_v {
         self.addArrangedSubview(PreferencesSection([
             PreferencesRow(localizedString("GPU to show"), component: self.button!)
         ]))
+        
+        if Fleet.available {
+            self.addArrangedSubview(PreferencesSection([
+                PreferencesRow(localizedString("Show fleet GPU"), component: self.switchView(
+                    action: #selector(self.toggleFleet),
+                    state: Fleet.enabled(.GPU)
+                ))
+            ]))
+        }
     }
     
     internal func setList(_ gpus: GPUs) {
@@ -178,5 +188,9 @@ internal class Settings: NSStackView, Settings_v {
         self.showTypeValue = controlState(sender)
         Store.shared.set(key: "\(self.title)_showType", value: self.showTypeValue)
         self.callback()
+    }
+    @objc private func toggleFleet(_ sender: NSControl) {
+        Store.shared.set(key: Fleet.enabledKey(.GPU), value: controlState(sender))
+        self.callbackWhenToggleFleet()
     }
 }

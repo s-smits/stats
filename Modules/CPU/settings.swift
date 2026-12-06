@@ -85,11 +85,11 @@ internal class Settings: NSStackView, Settings_v {
             ))
         ]))
         
-        if FleetLoad.available {
+        if Fleet.available {
             self.addArrangedSubview(PreferencesSection([
                 PreferencesRow(localizedString("Show fleet load"), component: self.switchView(
                     action: #selector(self.toggleFleetLoad),
-                    state: FleetLoad.enabled
+                    state: Fleet.enabled(.CPU)
                 ))
             ]))
         }
@@ -185,7 +185,7 @@ internal class Settings: NSStackView, Settings_v {
     }
     
     @objc func toggleFleetLoad(_ sender: NSControl) {
-        Store.shared.set(key: FleetLoad.enabledKey, value: controlState(sender))
+        Store.shared.set(key: Fleet.enabledKey(.CPU), value: controlState(sender))
         self.callbackWhenToggleFleetLoad()
     }
     
