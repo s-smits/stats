@@ -13,7 +13,7 @@ import Cocoa
 import Kit
 
 internal class Preview: PreviewWrapper {
-    private let chartHistory = LineChartData(capacity: FleetLoad.capacity)
+    private let chartHistory = LineChartData(capacity: Fleet.capacity)
     private var latestLoad: CPU_Load?
     private var latestAverage: CPU_AverageLoad?
     private var latestFrequency: CPU_Frequency?
@@ -82,14 +82,12 @@ internal class Preview: PreviewWrapper {
     
     /// Every machine the fleet command reports, in its order, each with fifteen minutes of readings.
     private var fleet: [FleetHost] = []
-    private var picker: NSSegmentedControl? = nil
-    /// The machine the page shows, by label; empty for this Mac.
-    private var selected: String = Store.shared.string(key: FleetLoad.selectedKey, defaultValue: "")
+    private var picker: FleetPicker? = nil
     /// The page's machine and its number of cores when it was built, which a change rebuilds.
     private var shown: String = ""
     
     private var remotes: [FleetHost] { self.fleet.filter { !$0.local } }
-    private var remote: FleetHost? { self.remotes.first { $0.label == self.selected } }
+    private var remote: FleetHost? { self.remotes.first { $0.label == Fleet.selected(self.module) } }
     private var shape: String { self.remote.map { "\($0.label)#\($0.coreKinds.count)" } ?? "" }
     
     private var numberOfProcesses: Int {
@@ -104,7 +102,9 @@ internal class Preview: PreviewWrapper {
         let host = self.remote
         self.shown = self.shape
         
-        let picker = self.pickerView()
+        let picker = FleetPicker(self.module) { [weak self] in self?.reload() }
+        self.picker = picker
+        self.updatePicker()
         self.addArrangedSubview(picker)
         picker.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
         
@@ -364,39 +364,8 @@ internal class Preview: PreviewWrapper {
         return view
     }
     
-    private func pickerView() -> NSSegmentedControl {
-        let picker = NSSegmentedControl(labels: [], trackingMode: .selectOne, target: self, action: #selector(self.pick))
-        picker.segmentDistribution = .fillEqually
-        self.picker = picker
-        self.updatePicker()
-        return picker
-    }
-    
-    /// This Mac, then every other machine the fleet command reports; hidden while it reports none.
     private func updatePicker() {
-        guard let picker = self.picker else { return }
-        let remotes = self.remotes
-        let labels = [localizedString("This Mac")] + remotes.map { $0.label }
-        if picker.segmentCount != labels.count || labels.indices.contains(where: { picker.label(forSegment: $0) != labels[$0] }) {
-            picker.segmentCount = labels.count
-            for (i, label) in labels.enumerated() {
-                picker.setLabel(label, forSegment: i)
-            }
-        }
-        for (i, host) in remotes.enumerated() {
-            picker.setToolTip(host.state == "read" ? nil : localizedString(host.state == "unreachable" ? "Unreachable" : "Connecting…"), forSegment: i + 1)
-        }
-        picker.selectedSegment = remotes.firstIndex { $0.label == self.selected }.map { $0 + 1 } ?? 0
-        picker.isHidden = remotes.isEmpty
-    }
-    
-    @objc private func pick(_ sender: NSSegmentedControl) {
-        let remotes = self.remotes
-        let i = sender.selectedSegment
-        self.selected = i > 0 && i <= remotes.count ? remotes[i - 1].label : ""
-        Store.shared.set(key: FleetLoad.selectedKey, value: self.selected)
-        // Rebuild after the control's own action returns, since the rebuild replaces it.
-        DispatchQueue.main.async { self.reload() }
+        self.picker?.show(self.remotes.map { ($0.label, $0.state) })
     }
     
     private func reload() {
@@ -547,7 +516,7 @@ internal class Preview: PreviewWrapper {
         }
     }
     
-    public func fleetCallback(_ value: CPU_FleetLine?) {
+    public func fleetCallback(_ value: FleetLine?) {
         DispatchQueue.main.async(execute: {
             self.fleet = value?.hosts.map { entry in
                 let host = self.fleet.first { $0.label == entry.label } ?? FleetHost(label: entry.label)

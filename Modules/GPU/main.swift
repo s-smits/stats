@@ -108,6 +108,7 @@ public class GPU: Module {
     
     private var infoReader: InfoReader? = nil
     private var processReader: ProcessReader? = nil
+    private var fleetStreamReader: FleetStreamReader? = nil
     
     private var selectedGPU: String = ""
     
@@ -149,6 +150,9 @@ public class GPU: Module {
             self?.previewView.processCallback(value)
         }
         #endif
+        self.fleetStreamReader = FleetStreamReader(.GPU) { [weak self] value in
+            self?.previewView.fleetCallback(value)
+        }
         self.selectedGPU = Store.shared.string(key: "\(self.config.name)_gpu", defaultValue: self.selectedGPU)
         
         self.settingsView.selectedGPUHandler = { [weak self] value in
@@ -173,7 +177,12 @@ public class GPU: Module {
             self?.processReader?.setInterval(value)
         }
         
-        self.setReaders([self.infoReader, self.processReader])
+        self.settingsView.callbackWhenToggleFleet = { [weak self] in
+            guard let self, self.enabled else { return }
+            self.fleetStreamReader?.start()
+        }
+        
+        self.setReaders([self.infoReader, self.processReader, self.fleetStreamReader])
     }
     
     private func infoCallback(_ raw: GPUs?) {

@@ -30,6 +30,16 @@ internal class Preview: PreviewWrapper {
     }
     
     private var fpsField: NSTextField? = nil
+    private var titleField: NSTextField? = nil
+    
+    /// Every machine the fleet command reports, in its order, each with fifteen minutes of readings.
+    private var fleet: [FleetHost] = []
+    private var picker: FleetPicker? = nil
+    /// The machine the page showed when it was built, which a change rebuilds.
+    private var shown: String = ""
+    
+    private var remotes: [FleetHost] { self.fleet.filter { !$0.local } }
+    private var remote: FleetHost? { self.remotes.first { $0.label == Fleet.selected(self.module) } }
     
     private var utilizationBar: BarChartView? = nil
     private var utilizationField: NSTextField? = nil
@@ -57,20 +67,42 @@ internal class Preview: PreviewWrapper {
     }
     
     public override func loadContent() {
-        self.addArrangedSubview(PreferencesSection([self.quickView()]))
+        let host = self.remote
+        self.shown = host?.label ?? ""
         
-        let (historyView, historyChart) = self.historyView(self.utilizationHistory)
+        let picker = FleetPicker(self.module) { [weak self] in self?.reload() }
+        self.picker = picker
+        self.updatePicker()
+        self.addArrangedSubview(picker)
+        picker.widthAnchor.constraint(equalTo: self.widthAnchor).isActive = true
+        
+        self.addArrangedSubview(PreferencesSection([self.quickView(host)]))
+        
+        let (historyView, historyChart) = self.historyView(host?.utilization ?? self.utilizationHistory)
         self.utilizationLineChart = historyChart
         
-        let (aneHistoryView, aneHistoryChart) = self.historyView(self.aneHistory)
-        self.aneLineChart = aneHistoryChart
-        
-        let (memoryHistoryView, memoryHistoryChart) = self.historyView(self.memoryHistory)
+        let (memoryHistoryView, memoryHistoryChart) = self.historyView(host?.memory ?? self.memoryHistory)
         memoryHistoryChart.setLegend(x: true, y: false)
         memoryHistoryChart.setToolTipFunc { v in
             return Units(bytes: Int64(v.value)).getReadableMemory(style: .memory)
         }
         self.memoryLineChart = memoryHistoryChart
+        
+        // Another machine reports no ANE, FPS or processes.
+        if let host {
+            let splitView = NSStackView()
+            splitView.orientation = .horizontal
+            splitView.distribution = .fillEqually
+            splitView.addArrangedSubview(PreferencesSection(title: localizedString("GPU utilization history"), [historyView]))
+            splitView.addArrangedSubview(PreferencesSection(title: localizedString("Memory usage history"), [memoryHistoryView]))
+            self.addArrangedSubview(splitView)
+            self.addArrangedSubview(NSView())
+            self.renderRemote(host)
+            return
+        }
+        
+        let (aneHistoryView, aneHistoryChart) = self.historyView(self.aneHistory)
+        self.aneLineChart = aneHistoryChart
         
         let (fpsHistoryView, fpsHistoryChart) = self.historyView(self.fpsHistory)
         fpsHistoryChart.setSuffix(" fps")
@@ -105,6 +137,8 @@ internal class Preview: PreviewWrapper {
         self.processes = nil
         self.processesSection = nil
         self.fpsField = nil
+        self.titleField = nil
+        self.picker = nil
         self.utilizationBar = nil
         self.utilizationField = nil
         self.renderBar = nil
@@ -125,7 +159,7 @@ internal class Preview: PreviewWrapper {
         fatalError("init(coder:) has not been implemented")
     }
     
-    private func quickView() -> NSView {
+    private func quickView(_ host: FleetHost?) -> NSView {
         let view = NSStackView()
         view.distribution = .fill
         view.orientation = .horizontal
@@ -157,10 +191,14 @@ internal class Preview: PreviewWrapper {
             }
             
             let fpsField = LabelField("0 FPS")
+            fpsField.isHidden = host != nil
             self.fpsField = fpsField
             
+            let titleField = LabelField(host?.title ?? titleValue)
+            self.titleField = titleField
+            
             let title = NSStackView()
-            title.addArrangedSubview(LabelField(titleValue))
+            title.addArrangedSubview(titleField)
             title.addArrangedSubview(NSView())
             title.addArrangedSubview(fpsField)
             
@@ -340,6 +378,7 @@ internal class Preview: PreviewWrapper {
     }
     
     private func renderLoad(_ value: GPU_Info) {
+        guard self.remote == nil else { return }
         if (self.window?.isVisible ?? false) || !self.initialized {
             if let value = value.utilization {
                 self.utilizationField?.stringValue = "\(Int(value.rounded(toPlaces: 2) * 100))%"
@@ -361,6 +400,52 @@ internal class Preview: PreviewWrapper {
                 self.fpsField?.stringValue = "\(Int(value)) FPS"
             }
             self.initialized = true
+        }
+    }
+    
+    private func updatePicker() {
+        self.picker?.show(self.remotes.map { ($0.label, $0.state) })
+    }
+    
+    private func reload() {
+        guard self.contentLoaded else { return }
+        self.unloadContent()
+        self.loadContent()
+    }
+    
+    public func fleetCallback(_ value: FleetLine?) {
+        DispatchQueue.main.async(execute: {
+            self.fleet = value?.hosts.map { entry in
+                let host = self.fleet.first { $0.label == entry.label } ?? FleetHost(label: entry.label)
+                host.record(entry)
+                return host
+            } ?? []
+            guard self.contentLoaded else { return }
+            if (self.remote?.label ?? "") != self.shown {
+                self.reload()
+                return
+            }
+            self.updatePicker()
+            if let host = self.remote, self.window?.isVisible ?? false {
+                self.renderRemote(host)
+            }
+        })
+    }
+    
+    /// The page for another machine: its last reading and its utilisation and memory history.
+    private func renderRemote(_ host: FleetHost) {
+        self.titleField?.stringValue = host.title
+        self.utilizationLineChart?.historyUpdated()
+        self.memoryLineChart?.historyUpdated()
+        let gpu = host.latest
+        for (bar, field, value) in [
+            (self.utilizationBar, self.utilizationField, gpu?.device),
+            (self.renderBar, self.renderField, gpu?.renderer),
+            (self.tilerBar, self.tilerField, gpu?.tiler),
+            (self.aneBar, self.aneField, nil)
+        ] {
+            field?.stringValue = value.map { "\(Int($0.rounded()))%" } ?? "–"
+            bar?.setValue(ColorValue((value ?? 0) / 100))
         }
     }
 }
