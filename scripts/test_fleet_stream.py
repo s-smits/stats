@@ -6,6 +6,8 @@ from __future__ import annotations
 import importlib.util
 import json
 import pathlib
+import subprocess
+import sys
 import unittest
 
 SCRIPT_PATH = pathlib.Path(__file__).with_name("fleet-stream.py")
@@ -24,11 +26,37 @@ class FleetStreamTests(unittest.TestCase):
             "box-b=ssh-b",
             "box-c",
             "box-a duplicate-ignored",
+            "box-d\tssh-d\tENV=1",
+            "bad-opt=-oProxyCommand=id",
+            "bad-opt2 -oProxyCommand=id",
+            "bad-space=ssh target",
+            "-oProxyCommand=id",
         ]
         self.assertEqual(
             fleet_stream.parse_host_specs(lines),
-            [("box-a", "ssh-a"), ("box-b", "ssh-b"), ("box-c", "box-c")],
+            [("box-a", "ssh-a"), ("box-b", "ssh-b"), ("box-c", "box-c"), ("box-d", "ssh-d")],
         )
+
+    def test_command_for_host_uses_double_dash_and_persist_flag(self) -> None:
+        streaming = fleet_stream.command_for_host("box-a", 1.0, persist=True)
+        self.assertIn("--", streaming)
+        self.assertEqual(streaming[streaming.index("--") + 1], "box-a")
+
+        one_shot = fleet_stream.command_for_host("box-a", 1.0, persist=False)
+        self.assertIn("ControlPath=none", one_shot)
+        self.assertNotIn("ControlPersist=300", one_shot)
+        self.assertEqual(one_shot[one_shot.index("--") + 1], "box-a")
+
+    def test_split_blocks_handles_multibyte_and_embedded_dashes(self) -> None:
+        part1 = "cores 4\nproc 1 1.0 worker---\nmodel café".encode("utf-8")
+        # Split mid-UTF-8 character ("é" is 0xc3 0xa9)
+        cut = part1.index(b"\xc3") + 1
+        blocks, rest = fleet_stream.split_blocks(part1[:cut])
+        self.assertEqual(blocks, [])
+        blocks, rest = fleet_stream.split_blocks(rest + part1[cut:] + b"\n---\ncores 4\n")
+        self.assertEqual(len(blocks), 1)
+        self.assertEqual(blocks[0].decode("utf-8"), "cores 4\nproc 1 1.0 worker---\nmodel café")
+        self.assertEqual(rest, b"cores 4\n")
 
     def test_detail_of_macos_block_with_gpu(self) -> None:
         block = "\n".join(
@@ -72,12 +100,12 @@ class FleetStreamTests(unittest.TestCase):
             ],
         )
 
-    def test_detail_of_linux_gpu_and_carries_previous_top(self) -> None:
+    def test_detail_of_linux_gpu_empty_model_and_carries_previous_top(self) -> None:
         prev = {"top": [{"pid": 99, "cpu": 33.3, "name": "worker"}]}
         block = "\n".join(
             [
                 "cores 4",
-                "model Intel(R) Core(TM) i7-7700HQ CPU @ 2.80GHz",
+                "model ",
                 "load 0.34 0.25 0.43",
                 "cpu 4.0 1.0 95.0",
                 "core 5.0 2.0 3.0 10.0",
@@ -87,6 +115,7 @@ class FleetStreamTests(unittest.TestCase):
         detail = fleet_stream.detail_of(block, prev)
         self.assertIsNotNone(detail)
         assert detail is not None
+        self.assertIsNone(detail["model"])
         self.assertIsNone(detail["clusters"])
         self.assertEqual(
             detail["gpu"],
@@ -106,13 +135,11 @@ class FleetStreamTests(unittest.TestCase):
         self.assertIsNone(fleet_stream.detail_of("cores 0\nload 1 2 3\ncpu 10 10 80"))
         self.assertIsNone(fleet_stream.detail_of("cores 8\nload 1 2\ncpu 10 10 80"))
         self.assertIsNone(fleet_stream.gpu_of("- - - - - GPU"))
+        self.assertIsNone(fleet_stream.gpu_of("17 - - - - "))
 
-    def test_local_once_roundtrip_json(self) -> None:
-        import subprocess
-        import sys
-
+    def test_local_once_roundtrip_and_dedup_local_label(self) -> None:
         out = subprocess.check_output(
-            [sys.executable, str(SCRIPT_PATH), "--once", "--local", "this-host"],
+            [sys.executable, str(SCRIPT_PATH), "--once", "--local", "this-host", "this-host=unreachable.invalid"],
             text=True,
             timeout=15,
         )
@@ -125,7 +152,9 @@ class FleetStreamTests(unittest.TestCase):
         self.assertEqual(host["state"], "read")
         self.assertGreater(host["cores"], 0)
         self.assertIsNotNone(host["cpu"])
-        self.assertIsNotNone(host["gpu"])
+        if host["gpu"] is not None:
+            self.assertIsInstance(host["gpu"]["model"], str)
+            self.assertIsInstance(host["gpu"]["device"], (int, float))
 
 
 if __name__ == "__main__":

@@ -32,7 +32,9 @@ from typing import Any, Dict, Iterable, List, Optional, Sequence, Tuple
 SILENT_EXTRA_SECONDS = 20.0
 RETRY_SECONDS = 3.0
 ONCE_TIMEOUT_SECONDS = 15.0
-UNIX_SOCKET_MAX = 100
+# macOS sockaddr_un.sun_path is 104 bytes (103 usable) and OpenSSH appends 17 bytes
+# (".XXXXXXXXXXXXXXXX") when binding a mux listener, capping ControlPath at 86 bytes.
+UNIX_SOCKET_MAX = 86
 
 DETAIL_PY = r'''
 import glob, os, subprocess, sys, time
@@ -48,11 +50,15 @@ def emit(lines):
     except BrokenPipeError:
         sys.exit(0)
 
+def one_line(text, default=""):
+    cleaned = (text or "").replace("\n", " ").replace("\r", " ").strip()
+    return cleaned or default
+
 if linux:
     hz = os.sysconf("SC_CLK_TCK")
     try:
         with open("/proc/cpuinfo") as f:
-            model = next((l.split(":", 1)[1].strip() for l in f if l.startswith("model name")), "")
+            model = one_line(next((l.split(":", 1)[1] for l in f if l.startswith("model name")), ""))
     except OSError:
         model = ""
     clusters = None
@@ -88,7 +94,7 @@ if linux:
             fields = s[rparen + 2:].split()
             if len(fields) < 13:
                 continue
-            name = s[lparen + 1:rparen].replace("\n", " ").replace("\r", " ")
+            name = one_line(s[lparen + 1:rparen])
             now[pid] = (int(fields[11]) + int(fields[12]), name)
         span = (at - seen_at) * hz
         rows = (
@@ -112,7 +118,7 @@ if linux:
             ("rc6", card + "/gt/gt0/rc6_residency_ms"),
             ("rc6", card + "/power/rc6_residency_ms"),
         )
-        found = [(kind, path) for kind, path in candidates if os.path.exists(path)]
+        found = [(kind, path) for kind, path in candidates if os.access(path, os.R_OK)]
         if found:
             gpu_kind, gpu_card = found[0]
             event = {}
@@ -124,15 +130,17 @@ if linux:
                             event[k] = v
             except OSError:
                 pass
-            try:
-                out = subprocess.run(
-                    ["lspci", "-s", event.get("PCI_SLOT_NAME", "")],
-                    capture_output=True,
-                    text=True,
-                ).stdout
-                gpu_name = out.split(": ", 1)[1].split(" (rev")[0].strip()
-            except (OSError, IndexError):
-                gpu_name = event.get("DRIVER", "GPU")
+            name = ""
+            slot = event.get("PCI_SLOT_NAME", "").strip()
+            if slot:
+                try:
+                    res = subprocess.run(["lspci", "-s", slot], capture_output=True, text=True)
+                    first = res.stdout.splitlines()[0] if res.returncode == 0 and res.stdout else ""
+                    if ": " in first:
+                        name = first.split(": ", 1)[1].split(" (rev")[0]
+                except OSError:
+                    pass
+            gpu_name = one_line(name, one_line(event.get("DRIVER"), "GPU"))
             break
 
     idle_seen = None
@@ -149,7 +157,7 @@ if linux:
             return [max(0, min(100, v)), None, None, None, None, gpu_name]
         at = time.monotonic()
         before_idle, idle_seen = idle_seen, (v, at)
-        if before_idle is None or at <= before_idle[1]:
+        if before_idle is None or at <= before_idle[1] or v < before_idle[0]:
             return None
         idle = 100.0 * (v - before_idle[0]) / ((at - before_idle[1]) * 1000.0)
         return [round(max(0.0, min(100.0, 100.0 - idle))), None, None, None, None, gpu_name]
@@ -167,18 +175,22 @@ else:
     lib.host_processor_info.restype = ctypes.c_int
     lib.vm_deallocate.argtypes = [ctypes.c_uint, ctypes.c_void_p, ctypes.c_size_t]
     lib.vm_deallocate.restype = ctypes.c_int
+    host = lib.mach_host_self()
     task = ctypes.c_uint.in_dll(lib, "mach_task_self_").value
 
     def sysctl(name):
-        return subprocess.run(["sysctl", "-n", name], capture_output=True, text=True).stdout.strip()
+        try:
+            return subprocess.run(["sysctl", "-n", name], capture_output=True, text=True).stdout.strip()
+        except OSError:
+            return ""
 
-    model = sysctl("machdep.cpu.brand_string")
+    model = one_line(sysctl("machdep.cpu.brand_string"))
     p, e = sysctl("hw.perflevel0.logicalcpu"), sysctl("hw.perflevel1.logicalcpu")
     clusters = (int(e), int(p)) if p.isdigit() and e.isdigit() else None
 
     def ticks():
         n, info, size = ctypes.c_uint(), ctypes.POINTER(ctypes.c_int)(), ctypes.c_uint()
-        if lib.host_processor_info(lib.mach_host_self(), 2, ctypes.byref(n), ctypes.byref(info), ctypes.byref(size)) != 0:
+        if lib.host_processor_info(host, 2, ctypes.byref(n), ctypes.byref(info), ctypes.byref(size)) != 0:
             return []
         u = [info[i] & 0xFFFFFFFF for i in range(n.value * 4)]
         lib.vm_deallocate(task, ctypes.cast(info, ctypes.c_void_p), size.value * 4)
@@ -188,12 +200,15 @@ else:
         return [(y - x) % 2**32 for x, y in zip(a, b)]
 
     def busiest():
-        out = subprocess.run(
-            ["ps", "-Ac", "-o", "pid=,pcpu=,comm=", "-r"],
-            capture_output=True,
-            text=True,
-            env=dict(os.environ, LC_ALL="C"),
-        ).stdout
+        try:
+            out = subprocess.run(
+                ["ps", "-Ac", "-o", "pid=,pcpu=,comm=", "-r"],
+                capture_output=True,
+                text=True,
+                env=dict(os.environ, LC_ALL="C"),
+            ).stdout
+        except OSError:
+            return []
         rows = []
         for line in out.splitlines()[:8]:
             pid, cpu, name = (line.split(None, 2) + ["", "", ""])[:3]
@@ -203,7 +218,7 @@ else:
                 pct_cpu = float(cpu.replace(",", "."))
             except ValueError:
                 continue
-            rows.append((pct_cpu, int(pid), name.replace("\n", " ").replace("\r", " ")))
+            rows.append((pct_cpu, int(pid), one_line(name)))
         return rows
 
     io = ctypes.CDLL("/System/Library/Frameworks/IOKit.framework/IOKit")
@@ -216,11 +231,11 @@ else:
     io.IORegistryEntryCreateCFProperty.restype, io.IORegistryEntryCreateCFProperty.argtypes = V, [U, V, V, U]
     cf.CFStringCreateWithCString.restype, cf.CFStringCreateWithCString.argtypes = V, [V, ctypes.c_char_p, U]
     cf.CFDictionaryGetValue.restype, cf.CFDictionaryGetValue.argtypes = V, [V, V]
-    cf.CFNumberGetValue.argtypes = [V, ctypes.c_int, V]
+    cf.CFNumberGetValue.restype, cf.CFNumberGetValue.argtypes = ctypes.c_bool, [V, ctypes.c_long, V]
     cf.CFGetTypeID.restype, cf.CFGetTypeID.argtypes = ctypes.c_ulong, [V]
     cf.CFNumberGetTypeID.restype = cf.CFStringGetTypeID.restype = ctypes.c_ulong
-    cf.CFStringGetCString.argtypes = [V, ctypes.c_char_p, ctypes.c_long, U]
-    cf.CFRelease.argtypes = [V]
+    cf.CFStringGetCString.restype, cf.CFStringGetCString.argtypes = ctypes.c_bool, [V, ctypes.c_char_p, ctypes.c_long, U]
+    cf.CFRelease.restype, cf.CFRelease.argtypes = None, [V]
     UTF8 = 0x08000100
     STATS, DEVICE, DEVICE_ALT, RENDERER, TILER, MEMORY, MODEL, CORES = [
         cf.CFStringCreateWithCString(None, k.encode(), UTF8)
@@ -244,7 +259,7 @@ else:
     def text(ref):
         out = ctypes.create_string_buffer(256)
         ok = ref and cf.CFGetTypeID(ref) == cf.CFStringGetTypeID() and cf.CFStringGetCString(ref, out, 256, UTF8)
-        return out.value.decode("utf-8", "replace") if ok else None
+        return one_line(out.value.decode("utf-8", "replace")) if ok else None
 
     def held(service, key, read):
         ref = io.IORegistryEntryCreateCFProperty(service, key, None, 0)
@@ -286,7 +301,9 @@ else:
         return None
 
 def pct(d):
-    total = sum(d) or 1
+    total = sum(d)
+    if total <= 0:
+        return [0.0, 0.0, 100.0]
     return [100.0 * v / total for v in d]
 
 before = ticks()
@@ -324,6 +341,12 @@ _CLUSTERS_RE = re.compile(r"^(\d+) (\d+)$")
 _GPU_RE = re.compile(r"^(\S+) (\S+) (\S+) (\S+) (\S+) (.+)$")
 
 
+def _safe_token(value: str) -> bool:
+    if not value or value.startswith("-"):
+        return False
+    return not any(c.isspace() or ord(c) < 0x20 or ord(c) == 0x7F for c in value)
+
+
 def parse_host_spec(line: str) -> Optional[Tuple[str, str]]:
     """Parse one host specification into `(label, ssh_target)`.
 
@@ -331,18 +354,25 @@ def parse_host_spec(line: str) -> Optional[Tuple[str, str]]:
       - `label=ssh_target`
       - `label ssh_target [extra fields...]`
       - `ssh_target` (label equals ssh_target)
+
+    Rejects labels or targets starting with `-` or containing whitespace/control characters.
     """
     stripped = line.strip()
     if not stripped or stripped.startswith("#"):
         return None
-    if "=" in stripped and " " not in stripped.split("=", 1)[0]:
-        label, target = stripped.split("=", 1)
-        label, target = label.strip(), target.strip()
-        return (label, target) if label and target else None
+    if "=" in stripped:
+        head, tail = stripped.split("=", 1)
+        if not any(c.isspace() for c in head):
+            label, target = head.strip(), tail.strip()
+            if _safe_token(label) and _safe_token(target):
+                return (label, target)
+            return None
     parts = stripped.split()
-    if len(parts) == 1:
-        return (parts[0], parts[0])
-    return (parts[0], parts[1])
+    label = parts[0]
+    target = parts[0] if len(parts) == 1 else parts[1]
+    if _safe_token(label) and _safe_token(target):
+        return (label, target)
+    return None
 
 
 def parse_host_specs(lines: Iterable[str]) -> List[Tuple[str, str]]:
@@ -355,6 +385,18 @@ def parse_host_specs(lines: Iterable[str]) -> List[Tuple[str, str]]:
         seen.add(spec[0])
         hosts.append(spec)
     return hosts
+
+
+def split_blocks(buf: bytes) -> Tuple[List[bytes], bytes]:
+    """Split a raw byte stream on line-aligned `---` block terminators."""
+    while buf.startswith(b"---\n"):
+        buf = buf[4:]
+    delim = b"\n---\n"
+    if delim not in buf:
+        return [], buf
+    parts = buf.split(delim)
+    rest = parts.pop()
+    return parts, rest
 
 
 def _three_floats(text: Optional[str]) -> Optional[List[float]]:
@@ -422,9 +464,8 @@ def detail_of(block: str, previous: Optional[Dict[str, Any]] = None) -> Optional
         else:
             fields[raw_line[:space]] = raw_line[space + 1 :]
 
-    cores_raw = fields.get("cores", "")
     try:
-        cores = int(cores_raw)
+        cores = int(fields.get("cores", ""))
     except ValueError:
         return None
     loads = _three_floats(fields.get("load"))
@@ -454,9 +495,10 @@ def detail_of(block: str, previous: Optional[Dict[str, Any]] = None) -> Optional
     if not top and isinstance(previous, dict) and "top" in previous:
         top = previous["top"]
 
+    model = fields.get("model", "").strip() or None
     return {
         "cores": cores,
-        "model": fields.get("model", ""),
+        "model": model,
         "clusters": clusters,
         "loads": loads,
         "cpu": {"user": cpu[0], "system": cpu[1], "idle": cpu[2]},
@@ -466,17 +508,25 @@ def detail_of(block: str, previous: Optional[Dict[str, Any]] = None) -> Optional
     }
 
 
-def _ssh_control_dir() -> Optional[str]:
+def _ssh_control_socket(ssh_target: str) -> Optional[str]:
     uid = os.getuid()
-    path = os.path.join(tempfile.gettempdir(), f"stats-fleet-ssh-{uid}")
-    try:
-        os.makedirs(path, mode=0o700, exist_ok=True)
-        info = os.lstat(path)
-        if not stat.S_ISDIR(info.st_mode) or info.st_uid != uid or (info.st_mode & 0o077) != 0:
-            return None
-        return path
-    except OSError:
-        return None
+    digest = hashlib.sha256(ssh_target.encode("utf-8")).hexdigest()[:16]
+    bases: List[str] = [tempfile.gettempdir()]
+    if "/tmp" not in bases:
+        bases.append("/tmp")
+    for base in bases:
+        directory = os.path.join(base, f"stats-fleet-ssh-{uid}")
+        sock = os.path.join(directory, digest)
+        if len(sock.encode("utf-8")) > UNIX_SOCKET_MAX:
+            continue
+        try:
+            os.makedirs(directory, mode=0o700, exist_ok=True)
+            info = os.lstat(directory)
+            if stat.S_ISDIR(info.st_mode) and info.st_uid == uid and (info.st_mode & 0o077) == 0:
+                return sock
+        except OSError:
+            continue
+    return None
 
 
 def _remote_shell_script(interval: float) -> str:
@@ -488,7 +538,7 @@ def _remote_shell_script(interval: float) -> str:
     )
 
 
-def command_for_host(ssh_target: Optional[str], interval: float) -> List[str]:
+def command_for_host(ssh_target: Optional[str], interval: float, *, persist: bool = True) -> List[str]:
     if ssh_target is None:
         return [sys.executable, "-u", "-c", DETAIL_PY, f"{interval:.3f}"]
     opts = [
@@ -497,36 +547,36 @@ def command_for_host(ssh_target: Optional[str], interval: float) -> List[str]:
         "-o", "ServerAliveInterval=15",
         "-o", "ServerAliveCountMax=2",
     ]
-    ctrl_dir = _ssh_control_dir()
-    if ctrl_dir is not None:
-        digest = hashlib.sha256(ssh_target.encode("utf-8")).hexdigest()[:16]
-        sock = os.path.join(ctrl_dir, digest)
-        if len(sock.encode("utf-8")) <= UNIX_SOCKET_MAX:
-            opts += [
-                "-o", "ControlMaster=auto",
-                "-o", "ControlPersist=300",
-                "-o", f"ControlPath={sock}",
-            ]
-        else:
-            opts += ["-o", "ControlPath=none"]
+    sock = _ssh_control_socket(ssh_target) if persist else None
+    if sock is not None:
+        opts += [
+            "-o", "ControlMaster=auto",
+            "-o", "ControlPersist=300",
+            "-o", f"ControlPath={sock}",
+        ]
+    else:
+        opts += ["-o", "ControlPath=none"]
     remote_cmd = f"exec /bin/sh -c {shlex.quote(_remote_shell_script(interval))}"
-    return ["ssh", *opts, ssh_target, remote_cmd]
+    return ["ssh", *opts, "--", ssh_target, remote_cmd]
 
 
-def _kill_process_group(proc: subprocess.Popen[bytes]) -> None:
-    try:
-        os.killpg(proc.pid, signal.SIGKILL)
-    except ProcessLookupError:
-        pass
-    except OSError:
+def _kill_process_group(proc: subprocess.Popen[bytes], proc_lock: threading.Lock) -> None:
+    with proc_lock:
+        if proc.poll() is not None:
+            return
         try:
-            proc.kill()
-        except OSError:
+            os.killpg(proc.pid, signal.SIGKILL)
+        except ProcessLookupError:
             pass
-    try:
-        proc.wait(timeout=1.0)
-    except Exception:
-        pass
+        except OSError:
+            try:
+                proc.kill()
+            except OSError:
+                pass
+        try:
+            proc.wait(timeout=1.0)
+        except Exception:
+            pass
 
 
 class HostWatcher:
@@ -536,9 +586,9 @@ class HostWatcher:
         ssh_target: Optional[str],
         interval: float,
         stop_event: threading.Event,
-        children: set,
+        children: Dict[subprocess.Popen[bytes], threading.Lock],
         children_lock: threading.Lock,
-        once_event: Optional[threading.Event] = None,
+        once: bool = False,
     ) -> None:
         self.label = label
         self.ssh_target = ssh_target
@@ -547,7 +597,7 @@ class HostWatcher:
         self.stop_event = stop_event
         self.children = children
         self.children_lock = children_lock
-        self.once_event = once_event
+        self.once = once
         self._lock = threading.Lock()
         self._state: Any = "connecting"
 
@@ -565,11 +615,9 @@ class HostWatcher:
     def _set_state(self, st: Any) -> None:
         with self._lock:
             self._state = st
-        if self.once_event is not None and isinstance(st, dict):
-            self.once_event.set()
 
     def _follow_once(self) -> None:
-        argv = command_for_host(self.ssh_target, self.interval)
+        argv = command_for_host(self.ssh_target, self.interval, persist=not self.once)
         proc = subprocess.Popen(
             argv,
             stdin=subprocess.DEVNULL,
@@ -577,18 +625,16 @@ class HostWatcher:
             stderr=subprocess.DEVNULL,
             start_new_session=True,
         )
+        proc_lock = threading.Lock()
         with self.children_lock:
-            if self.stop_event.is_set():
-                _kill_process_group(proc)
-                return
-            self.children.add(proc)
+            self.children[proc] = proc_lock
         sel = selectors.DefaultSelector()
         assert proc.stdout is not None
         fd = proc.stdout.fileno()
         sel.register(fd, selectors.EVENT_READ)
         wait_limit = max(self.interval, 1.0) + SILENT_EXTRA_SECONDS
         deadline = time.monotonic() + wait_limit
-        buf = ""
+        buf = b""
         try:
             while not self.stop_event.is_set():
                 left = deadline - time.monotonic()
@@ -600,19 +646,17 @@ class HostWatcher:
                 chunk = os.read(fd, 8192)
                 if not chunk:
                     return
-                buf += chunk.decode("utf-8", "replace")
-                if "---\n" not in buf:
-                    continue
-                parts = buf.split("---\n")
-                buf = parts.pop()
-                for block in parts:
+                buf += chunk
+                blocks, buf = split_blocks(buf)
+                for raw_block in blocks:
+                    block = raw_block.decode("utf-8", "replace")
                     with self._lock:
                         prev = self._state if isinstance(self._state, dict) else None
                     parsed = detail_of(block, prev)
                     if parsed is not None:
                         self._set_state(parsed)
                         deadline = time.monotonic() + wait_limit
-                        if self.once_event is not None:
+                        if self.once:
                             return
         finally:
             try:
@@ -623,9 +667,9 @@ class HostWatcher:
                 proc.stdout.close()
             except Exception:
                 pass
+            _kill_process_group(proc, proc_lock)
             with self.children_lock:
-                self.children.discard(proc)
-            _kill_process_group(proc)
+                self.children.pop(proc, None)
 
     def run(self) -> None:
         while not self.stop_event.is_set():
@@ -635,7 +679,7 @@ class HostWatcher:
                 pass
             if self.stop_event.is_set():
                 return
-            if self.once_event is not None:
+            if self.once:
                 if not self.has_reading():
                     self._set_state("unreachable")
                 return
@@ -674,33 +718,25 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
 
     remote_hosts = parse_host_specs(raw_specs)
     stop_event = threading.Event()
-    children: set = set()
+    children: Dict[subprocess.Popen[bytes], threading.Lock] = {}
     children_lock = threading.Lock()
 
-    def shutdown(*_args: Any) -> None:
+    def request_stop(*_args: Any) -> None:
         stop_event.set()
-        with children_lock:
-            procs = list(children)
-        for proc in procs:
-            _kill_process_group(proc)
 
-    signal.signal(signal.SIGTERM, shutdown)
-    signal.signal(signal.SIGINT, shutdown)
+    signal.signal(signal.SIGTERM, request_stop)
+    signal.signal(signal.SIGINT, request_stop)
 
     watchers: List[HostWatcher] = []
-    once_events: List[threading.Event] = []
+    local_label: Optional[str] = None
     if not args.no_local:
         local_label = args.local_label or socket.gethostname().split(".")[0]
-        ev = threading.Event() if args.once else None
-        if ev is not None:
-            once_events.append(ev)
-        watchers.append(HostWatcher(local_label, None, interval, stop_event, children, children_lock, ev))
+        watchers.append(HostWatcher(local_label, None, interval, stop_event, children, children_lock, args.once))
 
     for label, target in remote_hosts:
-        ev = threading.Event() if args.once else None
-        if ev is not None:
-            once_events.append(ev)
-        watchers.append(HostWatcher(label, target, interval, stop_event, children, children_lock, ev))
+        if local_label is not None and label == local_label:
+            continue
+        watchers.append(HostWatcher(label, target, interval, stop_event, children, children_lock, args.once))
 
     threads = [threading.Thread(target=w.run, daemon=True) for w in watchers]
     for t in threads:
@@ -729,7 +765,16 @@ def main(argv: Optional[Sequence[str]] = None) -> int:
             except BrokenPipeError:
                 break
     finally:
-        shutdown()
+        stop_event.set()
+        cleanup_deadline = time.monotonic() + 1.5
+        for t in threads:
+            left = cleanup_deadline - time.monotonic()
+            if left > 0:
+                t.join(timeout=left)
+        with children_lock:
+            remaining = list(children.items())
+        for proc, proc_lock in remaining:
+            _kill_process_group(proc, proc_lock)
     return 0
 
 
